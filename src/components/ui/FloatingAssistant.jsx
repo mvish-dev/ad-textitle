@@ -284,7 +284,7 @@ function FloatingAssistant() {
                       <Icon name="smart_toy" className="text-white text-sm" />
                     </div>
                     <div className="bg-white border border-outline-variant/30 rounded-2xl rounded-bl-sm px-4 py-3 shadow-sm">
-                      <p className="text-sm text-primary leading-relaxed">{message.content}</p>
+                      <p className="text-sm text-primary leading-relaxed whitespace-pre-line">{message.content}</p>
                     </div>
                   </div>
                 )
