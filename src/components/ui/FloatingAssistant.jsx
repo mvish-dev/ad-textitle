@@ -8,6 +8,10 @@ const WHATSAPP_URL = whatsappUrl("Hi, I'd like to enquire about A D Textile's ma
 const CHAT_API_URL = 'https://adtextile-chatbot.vishfunfacts.workers.dev/api/chat'
 const CHAT_ERROR_MESSAGE = "Sorry, I'm having trouble responding right now. Please try again."
 
+// Must stay within the limits enforced by the chat Worker.
+const MAX_HISTORY_MESSAGES = 10
+const MAX_MESSAGE_LENGTH = 4000
+
 const QUICK_QUESTIONS = [
   { label: 'Product Information', query: "Can you tell me about A D Textile's products?" },
   { label: 'Manufacturing', query: "What are A D Textile's manufacturing capabilities?" },
@@ -37,14 +41,21 @@ function extractSSEEvents(buffer) {
   return { events, remainder }
 }
 
-// Cloudflare Workers AI streams `data: {"response":"..."}` chunks ending in
-// `data: [DONE]`. Falls back to other common field names, and to the raw
-// string, in case the worker's payload shape differs.
+// Depending on the model, Cloudflare Workers AI streams either OpenAI-style
+// `data: {"choices":[{"delta":{"content":"..."}}]}` chunks or
+// `data: {"response":"..."}` chunks, ending in `data: [DONE]`. Falls back to
+// other common field names, and to the raw string, in case the worker's
+// payload shape differs.
 function extractDeltaText(rawData) {
   if (rawData === '[DONE]') return ''
   try {
     const parsed = JSON.parse(rawData)
-    const value = parsed.response ?? parsed.text ?? parsed.content ?? parsed.delta
+    const value =
+      parsed.choices?.[0]?.delta?.content ??
+      parsed.response ??
+      parsed.text ??
+      parsed.content ??
+      parsed.delta
     return typeof value === 'string' ? value : ''
   } catch {
     return rawData
@@ -114,7 +125,11 @@ function FloatingAssistant() {
     if (!text || isStreamingRef.current) return
 
     const userMessage = { role: 'user', content: text }
+    // The Worker rejects empty or oversized messages and long conversations.
     const history = [...messages, userMessage]
+      .filter((message) => message.content)
+      .slice(-MAX_HISTORY_MESSAGES)
+      .map(({ role, content }) => ({ role, content: content.slice(0, MAX_MESSAGE_LENGTH) }))
 
     setMessages((prev) => [...prev, userMessage, { role: 'assistant', content: '' }])
     setInput('')
@@ -135,6 +150,13 @@ function FloatingAssistant() {
       const reader = response.body.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
+      let receivedText = false
+
+      const handleEvent = (rawData) => {
+        const delta = extractDeltaText(rawData)
+        if (delta) receivedText = true
+        appendAssistantDelta(delta)
+      }
 
       while (true) {
         const { done, value } = await reader.read()
@@ -144,18 +166,17 @@ function FloatingAssistant() {
         const { events, remainder } = extractSSEEvents(buffer)
         buffer = remainder
 
-        for (const rawData of events) {
-          appendAssistantDelta(extractDeltaText(rawData))
-        }
+        events.forEach(handleEvent)
       }
 
       // Flush any trailing bytes/event left in the decoder or buffer once
       // the stream closes without a final blank-line separator.
       buffer += decoder.decode()
       const { events } = extractSSEEvents(`${buffer}\n\n`)
-      for (const rawData of events) {
-        appendAssistantDelta(extractDeltaText(rawData))
-      }
+      events.forEach(handleEvent)
+
+      // Never leave a blank reply bubble behind.
+      if (!receivedText) throw new Error('Chat response was empty')
     } catch {
       replaceLastAssistantMessage(CHAT_ERROR_MESSAGE)
     } finally {
@@ -277,6 +298,7 @@ function FloatingAssistant() {
                   className="flex-1 bg-background border border-outline-variant/30 rounded-full px-4 py-3 text-sm text-primary focus:outline-none focus:border-secondary placeholder:text-on-surface-variant"
                   placeholder="Type your message..."
                   type="text"
+                  maxLength={MAX_MESSAGE_LENGTH}
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
                   onKeyDown={handleInputKeyDown}
